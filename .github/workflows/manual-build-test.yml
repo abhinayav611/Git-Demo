@@ -1,0 +1,131 @@
+name: Build and test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_ui_tests:
+        description: Run Selenium tests against the public demo CRM (creates a lead)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: page_object_model/pom.xml
+
+      - name: Build and compile tests
+        id: build_project
+        run: mvn --batch-mode --file page_object_model/pom.xml -DskipTests package
+
+      - name: Run Selenium UI tests
+        id: ui_tests
+        if: ${{ inputs.run_ui_tests }}
+        run: xvfb-run --auto-servernum mvn --batch-mode --file page_object_model/pom.xml test
+
+      - name: Generate workflow report
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build_project.outcome }}
+          UI_TESTS_REQUESTED: ${{ inputs.run_ui_tests }}
+          UI_TESTS_OUTCOME: ${{ steps.ui_tests.outcome }}
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          build_outcome = os.environ.get("BUILD_OUTCOME", "unknown")
+          ui_tests_requested = os.environ.get("UI_TESTS_REQUESTED", "false").lower() == "true"
+          ui_tests_outcome = os.environ.get("UI_TESTS_OUTCOME", "skipped")
+          report_dir = Path("page_object_model/target")
+          report_dir.mkdir(parents=True, exist_ok=True)
+
+          report_files = sorted((report_dir / "surefire-reports").glob("TEST-*.xml"))
+          test_cases = []
+          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          for report_file in report_files:
+              root = ET.parse(report_file).getroot()
+              for key in totals:
+                  totals[key] += int(root.attrib.get(key, 0))
+              for case in root.iter("testcase"):
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      result = "failed"
+                  elif case.find("skipped") is not None:
+                      result = "skipped"
+                  else:
+                      result = "passed"
+                  test_cases.append((case.attrib.get("classname", ""), case.attrib.get("name", ""), result))
+
+          screenshots = sorted((report_dir / "screenshots").glob("*.png"))
+
+          def markdown_cell(value):
+              return value.replace("|", "\\|")
+
+          lines = [
+              "# Workflow report",
+              "",
+              f"- **Build:** {build_outcome}",
+              f"- **Selenium UI tests:** {ui_tests_outcome if ui_tests_requested else 'not requested'}",
+          ]
+          if ui_tests_requested:
+              lines.extend([
+                  f"- **Test cases:** {totals['tests']} total, "
+                  f"{totals['tests'] - totals['failures'] - totals['errors'] - totals['skipped']} passed, "
+                  f"{totals['failures'] + totals['errors']} failed, {totals['skipped']} skipped",
+              ])
+              if test_cases:
+                  lines.extend(["", "## Test cases", "", "| Class | Test | Result |", "| --- | --- | --- |"])
+                  lines.extend(f"| {markdown_cell(cls)} | {markdown_cell(name)} | {result} |"
+                               for cls, name, result in test_cases)
+              elif ui_tests_outcome == "success":
+                  lines.extend(["", "No Surefire test report was generated."])
+
+          lines.extend(["", "## Screenshots", ""])
+          if screenshots:
+              lines.append(f"{len(screenshots)} screenshot(s) saved in `target/screenshots/`:")
+              lines.extend(f"- `{image.name}`" for image in screenshots)
+          else:
+              lines.append("No UI screenshots were generated.")
+
+          report = "\n".join(lines) + "\n"
+          (report_dir / "workflow-report.md").write_text(report, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(report)
+          PY
+
+      - name: Upload report, test results, and screenshots
+        id: upload_artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workflow-report-and-screenshots
+          path: |
+            page_object_model/target/workflow-report.md
+            page_object_model/target/surefire-reports/
+            page_object_model/target/screenshots/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Add artifact link to workflow summary
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.upload_artifacts.outputs.artifact-url }}
+        run: |
+          if [ -n "$ARTIFACT_URL" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "[Download report and screenshots]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
+          fi
