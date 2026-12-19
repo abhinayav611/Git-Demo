@@ -45,6 +45,7 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          import re
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
@@ -56,14 +57,47 @@ jobs:
 
           report_files = sorted((report_dir / "surefire-reports").glob("TEST-*.xml"))
           test_cases = []
+          failure_diagnostics = []
           totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
           for report_file in report_files:
               root = ET.parse(report_file).getroot()
               for key in totals:
                   totals[key] += int(root.attrib.get(key, 0))
               for case in root.iter("testcase"):
-                  if case.find("failure") is not None or case.find("error") is not None:
+                  failure = case.find("failure")
+                  if failure is None:
+                      failure = case.find("error")
+                  if failure is not None:
                       result = "failed"
+                      trace = failure.text or ""
+                      message_lines = failure.attrib.get("message", "").splitlines()
+                      message = message_lines[0] if message_lines else ""
+                      location = next(
+                          (line.strip() for line in trace.splitlines()
+                           if re.search(r"\bat [\w.$<>]+\([^)]+\.java:\d+\)", line)),
+                          "No Java source frame found; see the full Surefire trace."
+                      )
+                      diagnostic = f"{message}\n{trace}"
+                      if "Runtime.evaluate" in diagnostic and "maximizeCurrentWindow" in diagnostic:
+                          root_cause = (
+                              "ChromeDriver's maximizeCurrentWindow command failed because the browser's DevTools "
+                              "endpoint rejected Runtime.evaluate. Selenium reported no matching CDP implementation "
+                              "for the running Chrome version, and setup called window.maximize()."
+                          )
+                          resolution = (
+                              "Set the browser size with Chrome's --window-size option at startup and avoid "
+                              "window.maximize()."
+                          )
+                      else:
+                          root_cause = message or "The test failed; inspect the exception and source frame below."
+                          resolution = "Use the full exception trace in the Surefire artifact to determine the corrective change."
+                      failure_diagnostics.append({
+                          "test": f"{case.attrib.get('classname', '')}.{case.attrib.get('name', '')}",
+                          "message": message or "No exception message was recorded.",
+                          "location": location,
+                          "root_cause": root_cause,
+                          "resolution": resolution,
+                      })
                   elif case.find("skipped") is not None:
                       result = "skipped"
                   else:
@@ -93,6 +127,20 @@ jobs:
                                for cls, name, result in test_cases)
               elif ui_tests_outcome == "success":
                   lines.extend(["", "No Surefire test report was generated."])
+
+              if failure_diagnostics:
+                  lines.extend(["", "## Root-cause analysis"])
+                  for failure in failure_diagnostics:
+                      lines.extend([
+                          "",
+                          f"### {failure['test']}",
+                          f"- **Failure:** {failure['message'][:500]}",
+                          f"- **Where:** `{failure['location']}`",
+                          f"- **Root cause:** {failure['root_cause']}",
+                          f"- **Resolution:** {failure['resolution']}",
+                      ])
+              elif ui_tests_outcome == "success":
+                  lines.extend(["", "## Root-cause analysis", "", "No UI test failures were reported."])
 
           lines.extend(["", "## Screenshots", ""])
           if screenshots:

@@ -26,15 +26,14 @@ public class BaseClass {
         screenshotIndex = 1;
 
         ChromeOptions options = new ChromeOptions();
-        options.addArguments("guest");
+        options.addArguments("guest", "--window-size=1920,1080");
         driver = new ChromeDriver(options);
-        driver.manage().window().maximize();
         driver.get("http://leaftaps.com/opentaps/control/main");
         driver.manage().timeouts().implicitlyWait(Duration.ofSeconds(30));
         captureStepScreenshot("initial-page");
     }
 
-    @AfterMethod
+    @AfterMethod(alwaysRun = true)
     public void postConditions(ITestResult result) {
         if (driver == null) {
             return;
